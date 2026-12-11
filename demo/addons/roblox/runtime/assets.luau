@@ -220,6 +220,124 @@ set_prop = function(self, d, k, v, internal)
 	end
 end
 
+-------------------------------------------------------------------- particle emitters
+-- ParticleEmitter -> native CPUParticles3D on the parent part (or the part holding the parent
+-- Attachment). Color/Transparency/Size sequences become gradients and curves.
+
+local NORMAL_DIR = {
+	[Enum.NormalId.Top] = { x = 0, y = 1, z = 0 }, [Enum.NormalId.Bottom] = { x = 0, y = -1, z = 0 },
+	[Enum.NormalId.Front] = { x = 0, y = 0, z = -1 }, [Enum.NormalId.Back] = { x = 0, y = 0, z = 1 },
+	[Enum.NormalId.Right] = { x = 1, y = 0, z = 0 }, [Enum.NormalId.Left] = { x = -1, y = 0, z = 0 },
+}
+local next_emitter = 0
+
+local function seq_sample(kps, t)
+	if #kps == 0 then return 0 end
+	if t <= kps[1].Time then return kps[1].Value end
+	for i = 2, #kps do
+		local a, b = kps[i - 1], kps[i]
+		if t <= b.Time then
+			local k = if b.Time > a.Time then (t - a.Time) / (b.Time - a.Time) else 0
+			if typeof(a.Value) == "Color3" then return a.Value:Lerp(b.Value, k) end
+			return a.Value + (b.Value - a.Value) * k
+		end
+	end
+	return kps[#kps].Value
+end
+
+local function emitter_part(d)
+	local parent = d.parent
+	if not parent then return nil end
+	local pd = DATA[parent]
+	if class_is_a(pd.cls, "BasePart") then return parent end
+	if pd.cls.name == "Attachment" and pd.parent and class_is_a(DATA[pd.parent].cls, "BasePart") then return pd.parent end
+	return nil
+end
+
+local function emitter_settings(d, part)
+	local p = d.p
+	local function range(v, def)
+		if type(v) == "table" and v.Min then return v.Min, v.Max end
+		if type(v) == "number" then return v, v end
+		return def, def
+	end
+	local life_min, life_max = range(p.Lifetime, 1)
+	local speed_min, speed_max = range(p.Speed, 5)
+	local rot_min, rot_max = range(p.Rotation, 0)
+	local rs_min, rs_max = range(p.RotSpeed, 0)
+	-- colour + alpha keyed at every time either sequence has a keypoint
+	local ck = p.Color and p.Color.Keypoints or {}
+	local tk = p.Transparency and p.Transparency.Keypoints or {}
+	local times, seen = {}, {}
+	for _, kp in ck do if not seen[kp.Time] then seen[kp.Time] = true table.insert(times, kp.Time) end end
+	for _, kp in tk do if not seen[kp.Time] then seen[kp.Time] = true table.insert(times, kp.Time) end end
+	table.sort(times)
+	local colors = {}
+	for _, t in times do
+		local c = if #ck > 0 then seq_sample(ck, t) else Color3.new(1, 1, 1)
+		local tr = if #tk > 0 then seq_sample(tk, t) else 0
+		table.insert(colors, { t = t, r = c.R, g = c.G, b = c.B, a = math.clamp(1 - tr, 0, 1) })
+	end
+	local sizes = {}
+	for _, kp in (p.Size and p.Size.Keypoints or {}) do
+		table.insert(sizes, { t = kp.Time, s = kp.Value })
+	end
+	local spread = p.SpreadAngle or Vector2.new(0, 0)
+	local acc = p.Acceleration or Vector3.zero
+	local size = DATA[part].p.Size
+	local tex = tostring(p.Texture or "")
+	return {
+		enabled = p.Enabled ~= false, rate = p.Rate or 20,
+		life_min = life_min, life_max = life_max, speed_min = speed_min, speed_max = speed_max,
+		rot_min = rot_min, rot_max = rot_max, rotspeed_min = rs_min, rotspeed_max = rs_max,
+		spread = math.max(spread.X, spread.Y), dir = NORMAL_DIR[p.EmissionDirection] or NORMAL_DIR[Enum.NormalId.Top],
+		accel = { x = acc.X, y = acc.Y, z = acc.Z }, drag = p.Drag or 0, timescale = p.TimeScale or 1,
+		locked = p.LockedToPart == true, light_emission = p.LightEmission or 0, brightness = p.Brightness or 1,
+		texture = if is_res(tex) or tex:sub(1, 7) == "user://" then tex else "",
+		box = if DATA[d.parent].cls.name == "Attachment" then { x = 0.05, y = 0.05, z = 0.05 }
+			else { x = size.X / 2, y = size.Y / 2, z = size.Z / 2 },
+		colors = colors, sizes = sizes,
+	}
+end
+
+local function refresh_emitter(self, d)
+	local part = emitter_part(d)
+	local body = part and DATA[part].body
+	if d.emitter_id and (d.destroyed or not body) then
+		pcall(native.emitter_remove, d.emitter_id, false)
+		d.emitter_id = nil
+		return
+	end
+	if not body or d.destroyed then return end
+	if not d.emitter_id then
+		next_emitter += 1
+		d.emitter_id = next_emitter
+	end
+	native.emitter_set(body, d.emitter_id, emitter_settings(d, part))
+end
+
+local pe = CLASSES.ParticleEmitter
+pe.ancestry = function(self, d) refresh_emitter(self, d) end
+pe.destroyed = function(self, d) d.destroyed = true refresh_emitter(self, d) end
+pe.methods.Emit = function(self, count)
+	local d = DATA[self]
+	local part = emitter_part(d)
+	if part and DATA[part].body then
+		native.emitter_emit(DATA[part].body, emitter_settings(d, part), math.max(1, math.floor(tonumber(count) or 16)))
+	end
+end
+pe.methods.Clear = function(self)
+	local d = DATA[self]
+	if d.emitter_id then native.emitter_remove(d.emitter_id, true) end
+end
+local base_particle_set = set_prop
+set_prop = function(self, d, k, v, internal)
+	base_particle_set(self, d, k, v, internal)
+	if d.cls.name == "ParticleEmitter" and k ~= "Parent" and k ~= "Name" then
+		refresh_emitter(self, d)
+	end
+end
+
 -------------------------------------------------------------------- navigation meshes
 
 local nav_loaded

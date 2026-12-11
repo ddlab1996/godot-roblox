@@ -19,6 +19,13 @@
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/geometry_instance3d.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+#include <godot_cpp/classes/cpu_particles3d.hpp>
+#include <godot_cpp/classes/quad_mesh.hpp>
+#include <godot_cpp/classes/gradient.hpp>
+#include <godot_cpp/classes/gradient_texture2d.hpp>
+#include <godot_cpp/classes/curve.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <map>
 
 #include "lua.h"
@@ -248,7 +255,226 @@ static int l_body_light(lua_State *L) {
 	return 0;
 }
 
+// ---------------------------------------------------------------- particles
+// ParticleEmitter -> CPUParticles3D under the part's holder node (works on every renderer).
+// Settings come as one Lua table built by assets.luau; colours/sizes are full sequences.
+
+struct Emitter { int body = -1; ObjectID node; int amount = -1; };
+static std::map<int, Emitter> emitters;
+
+static double fnum(lua_State *L, int t, const char *k, double def) {
+	lua_getfield(L, t, k);
+	double v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : def;
+	lua_pop(L, 1);
+	return v;
+}
+static bool fbool(lua_State *L, int t, const char *k, bool def) {
+	lua_getfield(L, t, k);
+	bool v = lua_isnil(L, -1) ? def : lua_toboolean(L, -1);
+	lua_pop(L, 1);
+	return v;
+}
+static Vector3 fvec(lua_State *L, int t, const char *k, Vector3 def) {
+	lua_getfield(L, t, k);
+	Vector3 v = def;
+	if (lua_istable(L, -1)) {
+		int i = lua_gettop(L);
+		v = Vector3(fnum(L, i, "x", def.x), fnum(L, i, "y", def.y), fnum(L, i, "z", def.z));
+	}
+	lua_pop(L, 1);
+	return v;
+}
+
+static Ref<Texture2D> particle_texture(const String &path) {
+	if (path.begins_with("res://") || path.begins_with("user://")) {
+		Ref<Texture2D> t = ResourceLoader::get_singleton()->load(path);
+		if (t.is_valid()) return t;
+	}
+	// default: soft round dot
+	Ref<Gradient> g;
+	g.instantiate();
+	g->set_color(0, Color(1, 1, 1, 1));
+	g->set_color(1, Color(1, 1, 1, 0));
+	Ref<GradientTexture2D> d;
+	d.instantiate();
+	d->set_gradient(g);
+	d->set_fill(GradientTexture2D::FILL_RADIAL);
+	d->set_fill_from(Vector2(0.5, 0.5));
+	d->set_fill_to(Vector2(0.5, 0.0));
+	d->set_width(64);
+	d->set_height(64);
+	return d;
+}
+
+// Applies the settings table at index t. burst > 0: one-shot explosion of that many particles.
+static void configure(lua_State *L, int t, CPUParticles3D *p, Emitter *e, int burst) {
+	double life_min = fnum(L, t, "life_min", 1), life_max = MAX(life_min, fnum(L, t, "life_max", 1));
+	double rate = fnum(L, t, "rate", 20);
+	int amount = burst > 0 ? burst : (int)CLAMP(Math::ceil(rate * life_max) + 1, 1.0, 2000.0);
+	if (!e || e->amount != amount) {
+		p->set_amount(amount); // restarts emission, so only when it changes
+		if (e) e->amount = amount;
+	}
+	p->set_lifetime(life_max);
+	p->set_param_min(CPUParticles3D::PARAM_INITIAL_LINEAR_VELOCITY, fnum(L, t, "speed_min", 5));
+	p->set_param_max(CPUParticles3D::PARAM_INITIAL_LINEAR_VELOCITY, fnum(L, t, "speed_max", 5));
+	p->set_lifetime_randomness(life_max > 0 ? 1.0 - life_min / life_max : 0.0);
+	p->set_direction(fvec(L, t, "dir", Vector3(0, 1, 0)));
+	p->set_spread(CLAMP(fnum(L, t, "spread", 0), 0.0, 180.0));
+	p->set_gravity(fvec(L, t, "accel", Vector3()));
+	double drag = fnum(L, t, "drag", 0);
+	p->set_param_min(CPUParticles3D::PARAM_DAMPING, drag * fnum(L, t, "speed_min", 5));
+	p->set_param_max(CPUParticles3D::PARAM_DAMPING, drag * fnum(L, t, "speed_max", 5));
+	p->set_param_min(CPUParticles3D::PARAM_ANGLE, fnum(L, t, "rot_min", 0));
+	p->set_param_max(CPUParticles3D::PARAM_ANGLE, fnum(L, t, "rot_max", 0));
+	p->set_param_min(CPUParticles3D::PARAM_ANGULAR_VELOCITY, fnum(L, t, "rotspeed_min", 0));
+	p->set_param_max(CPUParticles3D::PARAM_ANGULAR_VELOCITY, fnum(L, t, "rotspeed_max", 0));
+	p->set_speed_scale(MAX(0.0, fnum(L, t, "timescale", 1)));
+	p->set_use_local_coordinates(fbool(L, t, "locked", false));
+	p->set_emission_shape(CPUParticles3D::EMISSION_SHAPE_BOX);
+	p->set_emission_box_extents(fvec(L, t, "box", Vector3(0.5, 0.5, 0.5)));
+
+	// colour + alpha over lifetime
+	PackedFloat32Array offs;
+	PackedColorArray cols;
+	lua_getfield(L, t, "colors");
+	if (lua_istable(L, -1)) {
+		int n = lua_objlen(L, -1);
+		for (int i = 1; i <= n; i++) {
+			lua_rawgeti(L, -1, i);
+			int k = lua_gettop(L);
+			offs.push_back(fnum(L, k, "t", 0));
+			cols.push_back(Color(fnum(L, k, "r", 1), fnum(L, k, "g", 1), fnum(L, k, "b", 1), fnum(L, k, "a", 1)));
+			lua_pop(L, 1);
+		}
+	}
+	lua_pop(L, 1);
+	if (offs.size() >= 1) {
+		Ref<Gradient> g;
+		g.instantiate();
+		g->set_offsets(offs);
+		g->set_colors(cols);
+		p->set_color_ramp(g);
+	}
+	// size over lifetime (studs)
+	double max_size = 0.001;
+	Ref<Curve> c;
+	c.instantiate();
+	lua_getfield(L, t, "sizes");
+	if (lua_istable(L, -1)) {
+		int n = lua_objlen(L, -1);
+		for (int i = 1; i <= n; i++) {
+			lua_rawgeti(L, -1, i);
+			max_size = MAX(max_size, fnum(L, lua_gettop(L), "s", 1));
+			lua_pop(L, 1);
+		}
+		c->set_max_value(max_size);
+		for (int i = 1; i <= n; i++) {
+			lua_rawgeti(L, -1, i);
+			int k = lua_gettop(L);
+			c->add_point(Vector2(fnum(L, k, "t", 0), fnum(L, k, "s", 1)));
+			lua_pop(L, 1);
+		}
+	}
+	lua_pop(L, 1);
+	if (c->get_point_count() > 0) {
+		p->set_param_curve(CPUParticles3D::PARAM_SCALE, c);
+		p->set_param_min(CPUParticles3D::PARAM_SCALE, 1.0);
+		p->set_param_max(CPUParticles3D::PARAM_SCALE, 1.0);
+	}
+
+	// look: camera-facing quad, unshaded, vertex colour; LightEmission > 0 glows (additive)
+	lua_getfield(L, t, "texture");
+	String tex = lua_isstring(L, -1) ? String::utf8(lua_tostring(L, -1)) : String();
+	lua_pop(L, 1);
+	Ref<QuadMesh> q = p->get_mesh();
+	if (q.is_null()) {
+		q.instantiate();
+		q->set_size(Vector2(1, 1));
+		p->set_mesh(q);
+	}
+	Ref<StandardMaterial3D> m = q->get_material();
+	if (m.is_null() || m->get_meta("tex", String()) != tex) {
+		m.instantiate();
+		m->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+		m->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
+		m->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+		m->set_billboard_mode(BaseMaterial3D::BILLBOARD_PARTICLES);
+		m->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, particle_texture(tex));
+		m->set_meta("tex", tex);
+		q->set_material(m);
+	}
+	double glow = fnum(L, t, "light_emission", 0), bright = fnum(L, t, "brightness", 1);
+	m->set_blend_mode(glow > 0.5 ? BaseMaterial3D::BLEND_MODE_ADD : BaseMaterial3D::BLEND_MODE_MIX);
+	m->set_albedo(Color(bright, bright, bright, 1));
+	m->set_flag(BaseMaterial3D::FLAG_DISABLE_FOG, glow > 0.5);
+
+	bool on = burst > 0 || (fbool(L, t, "enabled", true) && rate > 0);
+	if (p->is_emitting() != on) p->set_emitting(on);
+}
+
+static CPUParticles3D *emitter_node(int eid) {
+	auto it = emitters.find(eid);
+	if (it == emitters.end()) return nullptr;
+	return Object::cast_to<CPUParticles3D>(ObjectDB::get_instance(it->second.node));
+}
+
+// emitter_set(body, eid, settings): create or update a continuous emitter on a part.
+static int l_emitter_set(lua_State *L) {
+	int id = (int)luaL_checkinteger(L, 1);
+	Body *b = checkbody(L, 1);
+	int eid = (int)luaL_checkinteger(L, 2);
+	luaL_checktype(L, 3, LUA_TTABLE);
+	CPUParticles3D *p = emitter_node(eid);
+	if (p && emitters[eid].body != id) {
+		p->queue_free();
+		p = nullptr;
+	}
+	if (!p) {
+		p = memnew(CPUParticles3D);
+		p->set_emitting(false);
+		b->mesh->add_child(p);
+		emitters[eid] = Emitter{ id, ObjectID(p->get_instance_id()), -1 };
+	}
+	configure(L, 3, p, &emitters[eid], 0);
+	return 0;
+}
+
+// emitter_emit(body, settings, count): one-shot burst that frees itself.
+static int l_emitter_emit(lua_State *L) {
+	Body *b = checkbody(L, 1);
+	luaL_checktype(L, 2, LUA_TTABLE);
+	int n = (int)CLAMP(luaL_checkinteger(L, 3), 1, 2000);
+	CPUParticles3D *p = memnew(CPUParticles3D);
+	p->set_one_shot(true);
+	p->set_explosiveness_ratio(1.0);
+	b->mesh->add_child(p);
+	configure(L, 2, p, nullptr, n);
+	p->set_use_local_coordinates(false);
+	p->connect("finished", Callable(p, "queue_free"));
+	p->restart();
+	return 0;
+}
+
+// emitter_remove(eid, clear_only): stop (and delete) an emitter.
+static int l_emitter_remove(lua_State *L) {
+	int eid = (int)luaL_checkinteger(L, 1);
+	bool clear_only = lua_toboolean(L, 2);
+	CPUParticles3D *p = emitter_node(eid);
+	if (clear_only) {
+		if (p) p->restart(); // drops live particles
+		return 0;
+	}
+	if (p) p->queue_free();
+	emitters.erase(eid);
+	return 0;
+}
+
 void forget_visual(int id) {
+	for (auto it = emitters.begin(); it != emitters.end();) {
+		if (it->second.body == id) it = emitters.erase(it); // node dies with the body
+		else ++it;
+	}
 	auto it = visuals.find(id);
 	if (it == visuals.end()) return;
 	for (auto *c : it->second.trimesh)
@@ -361,6 +587,9 @@ void open_assets(lua_State *L, RobloxRuntime *rt) {
 		{ "body_anim_stop", l_body_anim_stop },
 		{ "body_set_trimesh", l_body_set_trimesh },
 		{ "body_light", l_body_light },
+		{ "emitter_set", l_emitter_set },
+		{ "emitter_emit", l_emitter_emit },
+		{ "emitter_remove", l_emitter_remove },
 		{ "audio_play", l_audio_play },
 		{ "audio_stop", l_audio_stop },
 		{ "audio_volume", l_audio_volume },
