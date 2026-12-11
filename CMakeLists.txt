@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.22)
+project(godot_roblox CXX C)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
+add_subdirectory(thirdparty/luau EXCLUDE_FROM_ALL)
+add_subdirectory(thirdparty/godot-cpp EXCLUDE_FROM_ALL)
+file(GLOB SOURCES src/*.cpp)
+add_library(roblox SHARED ${SOURCES})
+target_link_libraries(roblox PRIVATE godot::cpp Luau.VM Luau.Compiler)
+set_target_properties(roblox PROPERTIES PREFIX "lib" OUTPUT_NAME "roblox"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/demo/addons/roblox/bin
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/demo/addons/roblox/bin)

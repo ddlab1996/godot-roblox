@@ -1,0 +1,1 @@
+{ "ClassName": "SpawnLocation", "Properties": { "Anchored": true, "Size": [10, 1, 10], "Position": [0, 0.5, 0], "Color": [0.2, 0.6, 1.0], "Duration": 0 } }

@@ -1,0 +1,10 @@
+{
+  "ClassName": "Part",
+  "Properties": {
+    "Anchored": true,
+    "Size": [512, 4, 512],
+    "Position": [0, -2, 0],
+    "Color": [0.39, 0.37, 0.38],
+    "Material": "Slate"
+  }
+}

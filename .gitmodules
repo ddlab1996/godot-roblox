@@ -1,0 +1,6 @@
+[submodule "thirdparty/luau"]
+	path = thirdparty/luau
+	url = https://github.com/luau-lang/luau.git
+[submodule "thirdparty/godot-cpp"]
+	path = thirdparty/godot-cpp
+	url = https://github.com/godotengine/godot-cpp.git

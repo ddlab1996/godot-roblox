@@ -1,0 +1,54 @@
+# Builds the runtime extension for Linux, Windows and macOS (universal arm64 + x86_64),
+# then commits the binaries into demo/addons/roblox/bin so they can be pulled with git.
+name: build
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["demo/addons/roblox/bin/**"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-22.04, file: libroblox.so, args: "" }
+          - { name: windows, os: ubuntu-22.04, file: libroblox.dll, args: "-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake" }
+          - { name: macos, os: macos-14, file: libroblox.dylib, args: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: MinGW
+        if: matrix.name == 'windows'
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64 && sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix && sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.args }}
+      - name: Build
+        run: cmake --build build -j4
+      - name: Ad-hoc sign (macOS)
+        if: matrix.name == 'macos'
+        run: codesign --force -s - demo/addons/roblox/bin/libroblox.dylib && lipo -info demo/addons/roblox/bin/libroblox.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: demo/addons/roblox/bin/${{ matrix.file }}
+
+  commit:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - name: Commit binaries
+        run: |
+          mkdir -p demo/addons/roblox/bin
+          cp artifacts/linux/libroblox.so artifacts/windows/libroblox.dll artifacts/macos/libroblox.dylib demo/addons/roblox/bin/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git add -f demo/addons/roblox/bin
+          git diff --cached --quiet || git commit -m "Build runtime binaries [skip ci]"
+          git push
