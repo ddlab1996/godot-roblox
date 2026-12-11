@@ -15,7 +15,7 @@ jobs:
         include:
           - { name: linux, os: ubuntu-22.04, file: libroblox.so, args: "" }
           - { name: windows, os: ubuntu-22.04, file: libroblox.dll, args: "-DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake" }
-          - { name: macos, os: macos-14, file: libroblox.dylib, args: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0" }
+          - { name: macos, os: macos-latest, file: libroblox.dylib, args: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
